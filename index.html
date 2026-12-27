@@ -388,10 +388,23 @@
       position: static !important;
       max-height: none !important;
     }
-    #cam-scanner-box video {
+    #cam-scanner-box video, #prd-cam-box video {
       width: 100% !important;
-      border-radius: 16px !important;
+      max-height: 320px !important;
+      border-radius: 14px !important;
       object-fit: cover !important;
+    }
+    #cam-scanner-box, #prd-cam-box {
+      cursor: crosshair;
+    }
+    #cam-zoom-range::-webkit-slider-thumb, #prd-zoom-range::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 16px;
+      height: 16px;
+      border-radius: 999px;
+      background: #2563eb;
+      border: 2px solid #ffffff;
+      box-shadow: 0 2px 6px rgba(37, 99, 235, 0.5);
     }
 
     /* Print Rules */
@@ -433,6 +446,9 @@
 
   <!-- ==================== PRINT ONLY AREA ==================== -->
   <div id="print-area"></div>
+
+  <!-- Hidden element for HD photo barcode decoding -->
+  <div id="hidden-photo-scan" style="display:none;position:fixed;left:-9999px;top:-9999px;"></div>
 
   <!-- ==================== TOAST CONTAINER ==================== -->
   <div id="toast-container" class="fixed bottom-5 right-5 z-[100] flex flex-col gap-2.5 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
@@ -2583,16 +2599,318 @@
       } catch (e) {}
     }
 
+    let camTorchOn = false;
+    let camActiveTrack = null;
+    let camActivePrefix = 'cam';
+
+    function getSupportedBarcodeFormats() {
+      if (typeof Html5QrcodeSupportedFormats === 'undefined') return undefined;
+      const f = Html5QrcodeSupportedFormats;
+      return [
+        f.EAN_13, f.EAN_8, f.UPC_A, f.UPC_E,
+        f.CODE_128, f.CODE_39, f.ITF, f.CODABAR, f.QR_CODE,
+      ].filter((x) => x !== undefined);
+    }
+
+    function createScannerInstance(elementId) {
+      const formats = getSupportedBarcodeFormats();
+      const opts = {
+        verbose: false,
+        useBarCodeDetectorIfSupported: true,
+        experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+      };
+      if (formats && formats.length) opts.formatsToSupport = formats;
+      return new Html5Qrcode(elementId, opts);
+    }
+
+    function getSmartQrConfig() {
+      return {
+        fps: 15,
+        disableFlip: false,
+        aspectRatio: 1.5,
+        qrbox: (vw, vh) => {
+          const w = Math.max(180, Math.min(Math.floor(vw * 0.88), 340));
+          const h = Math.max(90, Math.min(Math.floor(vh * 0.52), 165));
+          return { width: w, height: h };
+        },
+        experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+      };
+    }
+
     function stopCameraScanner() {
+      camTorchOn = false;
+      camActiveTrack = null;
       if (html5QrScanner) {
         const ref = html5QrScanner;
         html5QrScanner = null;
         try {
-          ref.stop().then(() => ref.clear()).catch(() => {});
+          if (ref.isScanning) {
+            ref.stop().then(() => { try { ref.clear(); } catch (e) {} }).catch(() => {});
+          } else {
+            ref.clear();
+          }
         } catch (e) {}
       }
       const inlineWrap = document.getElementById('prd-cam-wrap');
       if (inlineWrap) inlineWrap.classList.add('hidden');
+    }
+
+    function detectAndBindCameraControls(prefix) {
+      camActivePrefix = prefix;
+      camTorchOn = false;
+      camActiveTrack = null;
+      try {
+        const box = document.getElementById(prefix === 'prd' ? 'prd-cam-box' : 'cam-scanner-box');
+        const video = box?.querySelector('video');
+        if (!video || !video.srcObject) return;
+        const tracks = video.srcObject.getVideoTracks ? video.srcObject.getVideoTracks() : [];
+        if (!tracks.length) return;
+        const track = tracks[0];
+        camActiveTrack = track;
+
+        // Tap video to refocus
+        video.onclick = () => pulseCamFocus();
+
+        const caps = track.getCapabilities ? track.getCapabilities() : {};
+        // Try continuous autofocus + auto exposure for sharper 1D barcode reading
+        const adv = {};
+        if (caps.focusMode && caps.focusMode.includes('continuous')) adv.focusMode = 'continuous';
+        if (caps.exposureMode && caps.exposureMode.includes('continuous')) adv.exposureMode = 'continuous';
+        if (caps.whiteBalanceMode && caps.whiteBalanceMode.includes('continuous')) adv.whiteBalanceMode = 'continuous';
+        if (Object.keys(adv).length && track.applyConstraints) {
+          track.applyConstraints({ advanced: [adv] }).catch(() => {});
+        }
+
+        // Show Torch button if supported
+        const torchBtn = document.getElementById(`${prefix}-torch-btn`);
+        if (torchBtn) {
+          torchBtn.classList.toggle('hidden', !caps.torch);
+          torchBtn.classList.remove('bg-amber-400', 'text-slate-900');
+          torchBtn.classList.add('bg-slate-800', 'text-white');
+        }
+
+        // Show Zoom slider if supported
+        const zoomWrap = document.getElementById(`${prefix}-zoom-wrap`);
+        const zoomRange = document.getElementById(`${prefix}-zoom-range`);
+        const zoomVal = document.getElementById(`${prefix}-zoom-val`);
+        if (zoomWrap && zoomRange && caps.zoom && caps.zoom.max > caps.zoom.min) {
+          zoomWrap.classList.remove('hidden');
+          zoomRange.min = caps.zoom.min;
+          zoomRange.max = Math.min(caps.zoom.max, 5);
+          zoomRange.step = caps.zoom.step || 0.1;
+          const settings = track.getSettings ? track.getSettings() : {};
+          const curZ = settings.zoom || caps.zoom.min;
+          zoomRange.value = curZ;
+          if (zoomVal) zoomVal.textContent = `${Number(curZ).toFixed(1)}x`;
+        } else if (zoomWrap) {
+          zoomWrap.classList.add('hidden');
+        }
+
+        // Show resolution info badge
+        const resEl = document.getElementById(`${prefix}-res-badge`);
+        if (resEl && track.getSettings) {
+          const st = track.getSettings();
+          if (st.width && st.height) resEl.textContent = `${st.width}×${st.height} HD`;
+        }
+      } catch (e) {}
+    }
+
+    function toggleCamTorch(prefix = camActivePrefix) {
+      if (!camActiveTrack || !camActiveTrack.applyConstraints) {
+        showToast(db?.settings?.lang === 'si' ? 'මෙම කැමරාවේ Flash පහසුකම නොමැත.' : 'Flashlight not supported on this camera.', 'info');
+        return;
+      }
+      camTorchOn = !camTorchOn;
+      camActiveTrack.applyConstraints({ advanced: [{ torch: camTorchOn }] })
+        .then(() => {
+          const btn = document.getElementById(`${prefix}-torch-btn`);
+          if (btn) {
+            btn.classList.toggle('bg-amber-400', camTorchOn);
+            btn.classList.toggle('text-slate-900', camTorchOn);
+            btn.classList.toggle('bg-slate-800', !camTorchOn);
+            btn.classList.toggle('text-white', !camTorchOn);
+          }
+        })
+        .catch(() => { camTorchOn = false; showToast('Could not toggle flashlight.', 'warning'); });
+    }
+
+    function setCamZoom(val, prefix = camActivePrefix) {
+      const num = Number(val);
+      const label = document.getElementById(`${prefix}-zoom-val`);
+      if (label) label.textContent = `${num.toFixed(1)}x`;
+      if (!camActiveTrack || !camActiveTrack.applyConstraints) return;
+      camActiveTrack.applyConstraints({ advanced: [{ zoom: num }] }).catch(() => {});
+    }
+
+    function pulseCamFocus() {
+      const isSi = db?.settings?.lang === 'si';
+      if (!camActiveTrack || !camActiveTrack.applyConstraints) return;
+      const caps = camActiveTrack.getCapabilities ? camActiveTrack.getCapabilities() : {};
+      if (caps.focusMode && caps.focusMode.includes('single-shot')) {
+        camActiveTrack.applyConstraints({ advanced: [{ focusMode: 'single-shot' }] })
+          .then(() => setTimeout(() => {
+            if (caps.focusMode.includes('continuous')) {
+              camActiveTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+            }
+          }, 500))
+          .catch(() => {});
+        showToast(isSi ? 'Auto-Focus නැවත සකස් කරමින්...' : 'Refocusing camera...', 'info');
+      } else if (caps.focusMode && caps.focusMode.includes('continuous')) {
+        camActiveTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+      }
+    }
+
+    async function startHDScannerWithFallback(scanner, config, onDecoded, prefix) {
+      const constraintLadder = [
+        { facingMode: 'environment', width: { ideal: 1920, min: 1280 }, height: { ideal: 1080, min: 720 } },
+        { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
+        { facingMode: 'environment' },
+      ];
+      let lastErr = null;
+      for (const vc of constraintLadder) {
+        try {
+          await scanner.start({ facingMode: 'environment' }, { ...config, videoConstraints: vc }, onDecoded, () => {});
+          setTimeout(() => detectAndBindCameraControls(prefix), 350);
+          return;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr || new Error('Camera unavailable');
+    }
+
+    function enhanceBarcodeImageToFile(img, { rotate = false, contrastBoost = true } = {}) {
+      return new Promise((resolve) => {
+        const maxDim = 1600;
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        if (w > maxDim || h > maxDim) {
+          const s = maxDim / Math.max(w, h);
+          w = Math.round(w * s);
+          h = Math.round(h * s);
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = rotate ? h : w;
+        canvas.height = rotate ? w : h;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        if (rotate) {
+          ctx.translate(canvas.width / 2, canvas.height / 2);
+          ctx.rotate(Math.PI / 2);
+          ctx.drawImage(img, -w / 2, -h / 2, w, h);
+        } else {
+          ctx.drawImage(img, 0, 0, w, h);
+        }
+        if (contrastBoost) {
+          try {
+            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const d = imgData.data;
+            let minL = 255, maxL = 0;
+            for (let i = 0; i < d.length; i += 4) {
+              const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+              if (l < minL) minL = l;
+              if (l > maxL) maxL = l;
+            }
+            const span = Math.max(20, maxL - minL);
+            for (let i = 0; i < d.length; i += 4) {
+              const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+              let v = ((l - minL) / span) * 255;
+              v = v < 118 ? Math.max(0, v * 0.45) : Math.min(255, 255 - (255 - v) * 0.35);
+              d[i] = d[i + 1] = d[i + 2] = v;
+            }
+            ctx.putImageData(imgData, 0, 0);
+          } catch (e) {}
+        }
+        canvas.toBlob((blob) => {
+          resolve(blob ? new File([blob], 'enhanced_barcode.png', { type: 'image/png' }) : null);
+        }, 'image/png');
+      });
+    }
+
+    async function handleBarcodePhotoScan(event, target) {
+      const file = event.target.files?.[0];
+      event.target.value = '';
+      if (!file) return;
+      const isSi = db?.settings?.lang === 'si';
+      if (typeof Html5Qrcode === 'undefined') {
+        showToast('Scanner library (html5-qrcode.min.js) missing.', 'warning');
+        return;
+      }
+
+      const statusEl = document.getElementById(target === 'product' ? 'prd-cam-status' : 'cam-scan-status');
+      if (statusEl) statusEl.textContent = isSi ? 'ඡායාරූපය පරීක්ෂා කරමින් පවතී...' : 'Reading barcode from sharp photo...';
+      showToast(isSi ? 'Photo එකෙන් Barcode කියවමින්...' : 'Scanning barcode from photo...', 'info');
+
+      let tempScanner = null;
+      const tryDecode = async (f) => {
+        if (!f) return null;
+        try {
+          return await tempScanner.scanFile(f, false);
+        } catch (e) {
+          return null;
+        }
+      };
+
+      try {
+        tempScanner = createScannerInstance('hidden-photo-scan');
+        let result = await tryDecode(file);
+
+        // Fallback: load into Image and try enhanced high-contrast + rotated passes for blurry/unclear barcodes
+        if (!result) {
+          const dataUrl = await new Promise((res, rej) => {
+            const r = new FileReader();
+            r.onload = () => res(String(r.result));
+            r.onerror = rej;
+            r.readAsDataURL(file);
+          });
+          const img = await new Promise((res, rej) => {
+            const im = new Image();
+            im.onload = () => res(im);
+            im.onerror = rej;
+            im.src = dataUrl;
+          });
+          const enhanced = await enhanceBarcodeImageToFile(img, { rotate: false, contrastBoost: true });
+          result = await tryDecode(enhanced);
+          if (!result) {
+            const rotated = await enhanceBarcodeImageToFile(img, { rotate: true, contrastBoost: false });
+            result = await tryDecode(rotated);
+          }
+          if (!result) {
+            const rotEnh = await enhanceBarcodeImageToFile(img, { rotate: true, contrastBoost: true });
+            result = await tryDecode(rotEnh);
+          }
+        }
+
+        if (result) {
+          const clean = String(result).trim();
+          if (target === 'product') {
+            playScanBeep();
+            const codeInp = document.getElementById('prd-code');
+            if (codeInp) codeInp.value = clean;
+            stopCameraScanner();
+            showToast(isSi ? `Barcode ලැබුණා: ${clean}` : `Barcode scanned: ${clean}`, 'success');
+            document.getElementById('prd-name')?.focus();
+          } else {
+            handleCameraDecoded(clean, target);
+          }
+        } else {
+          if (statusEl) statusEl.textContent = isSi ? '⚠ Barcode හඳුනාගත නොහැකි විය. Flash දමා පැහැදිලි photo එකක් ගන්න.' : '⚠ Could not read barcode. Try better lighting or closer focus.';
+          showToast(isSi ? 'Barcode පැහැදිලි නැත. Flash දමා නැවත උත්සාහ කරන්න.' : 'Could not detect barcode. Try sharper lighting or manual entry.', 'warning');
+        }
+      } catch (e) {
+        showToast(isSi ? 'ඡායාරූපය කියවීම අසාර්ථක විය.' : 'Failed to scan photo.', 'error');
+      } finally {
+        try { if (tempScanner) tempScanner.clear(); } catch (e) {}
+      }
+    }
+
+    function submitManualScanCode(target) {
+      const inp = document.getElementById('cam-manual-code');
+      const code = (inp?.value || '').trim();
+      if (!code) return;
+      inp.value = '';
+      handleCameraDecoded(code, target);
     }
 
     function toggleProductCameraScan() {
@@ -2611,17 +2929,16 @@
         return;
       }
 
-      // Stop any other active scanner first
       stopCameraScanner();
       wrap.classList.remove('hidden');
-      box.innerHTML = `<div class="p-6 text-center text-white text-xs"><i class="fa-solid fa-spinner fa-spin mr-1.5"></i>${isSi ? 'කැමරාව ආරම්භ වෙමින් පවතී...' : 'Starting camera...'}</div>`;
+      box.innerHTML = `<div class="p-6 text-center text-white text-xs"><i class="fa-solid fa-spinner fa-spin mr-1.5"></i>${isSi ? 'HD කැමරාව ආරම්භ වෙමින් පවතී...' : 'Starting HD camera...'}</div>`;
 
       setTimeout(() => {
         try {
-          html5QrScanner = new Html5Qrcode('prd-cam-box');
-          html5QrScanner.start(
-            { facingMode: 'environment' },
-            { fps: 12, qrbox: { width: 240, height: 120 } },
+          html5QrScanner = createScannerInstance('prd-cam-box');
+          startHDScannerWithFallback(
+            html5QrScanner,
+            getSmartQrConfig(),
             (decodedText) => {
               const clean = String(decodedText || '').trim();
               if (!clean) return;
@@ -2632,11 +2949,11 @@
               showToast(isSi ? `Barcode ලැබුණා: ${clean}` : `Barcode scanned: ${clean}`, 'success');
               document.getElementById('prd-name')?.focus();
             },
-            () => {}
+            'prd'
           ).catch((err) => {
             const b = document.getElementById('prd-cam-box');
             if (b) {
-              b.innerHTML = `<div class="p-4 text-center text-rose-300 text-xs"><i class="fa-solid fa-video-slash text-xl mb-1.5 block"></i>${isSi ? 'කැමරාව විවෘත කළ නොහැක. (Camera permission පරීක්ෂා කරන්න හෝ Barcode එක අතින් ටයිප් කරන්න.)' : 'Camera unavailable or permission denied. You can still type the barcode manually.'}<br/><span class="text-[10px] text-slate-400">${escapeHtml(String(err || ''))}</span></div>`;
+              b.innerHTML = `<div class="p-4 text-center text-amber-200 text-xs"><i class="fa-solid fa-video-slash text-xl mb-1.5 block"></i>${isSi ? 'Live කැමරාව විවෘත නොවීය. පහත <strong>HD Photo</strong> බොත්තමෙන් පැහැදිලි photo එකක් ගන්න හෝ Barcode අතින් ටයිප් කරන්න.' : 'Live camera unavailable. Use <strong>HD Photo</strong> below to snap a sharp photo, or type manually.'}<br/><span class="text-[10px] text-slate-400">${escapeHtml(String(err || ''))}</span></div>`;
             }
           });
         } catch (e) {
@@ -2658,27 +2975,65 @@
       }
 
       openModal(`
-        <div class="p-5">
-          <div class="flex items-center justify-between mb-3">
+        <div class="p-4 sm:p-5">
+          <div class="flex items-center justify-between mb-2.5">
             <div class="flex items-center gap-2.5">
-              <span class="icon-3d w-9 h-9 bg-gradient-to-br from-emerald-400 to-teal-700 text-sm">
-                <i class="fa-solid fa-camera"></i>
+              <span class="icon-3d w-9 h-9 bg-gradient-to-br from-blue-500 to-teal-600 text-sm">
+                <i class="fa-solid fa-barcode"></i>
               </span>
               <div>
-                <h3 class="text-sm font-extrabold text-slate-800">${isSi ? 'Camera Barcode / QR Scanner' : 'Camera Barcode Scanner'}</h3>
-                <p class="text-[11px] text-slate-500">${target === 'pos' ? (isSi ? 'භාණ්ඩයේ Barcode එක Camera එකට අල්ලන්න' : 'Point camera at product barcode') : target === 'return' ? (isSi ? 'බිල්පතේ Barcode එක Scan කරන්න' : 'Scan invoice barcode') : (isSi ? 'නව භාණ්ඩයේ Barcode එක Scan කරන්න' : 'Scan item barcode')}</p>
+                <h3 class="text-sm font-extrabold text-slate-800 flex items-center gap-1.5">
+                  <span>${isSi ? 'HD Barcode / QR Scanner' : 'HD Barcode Scanner'}</span>
+                  <span id="cam-res-badge" class="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[9px] font-bold">HD</span>
+                </h3>
+                <p class="text-[10.5px] text-slate-500">${target === 'pos' ? (isSi ? 'අඟල් 5-6ක් ඈතින් තබා Scan කරන්න' : 'Hold 5–6 inches away for sharp focus') : (isSi ? 'බිල්පතේ Barcode එක Scan කරන්න' : 'Scan invoice barcode')}</p>
               </div>
             </div>
             <button type="button" onclick="stopCameraScanner(); closeModal();" class="w-8 h-8 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600"><i class="fa-solid fa-xmark"></i></button>
           </div>
 
-          <div id="cam-scanner-box" class="w-full min-h-[240px] rounded-2xl overflow-hidden bg-slate-900 flex items-center justify-center text-white text-xs">
-            <span><i class="fa-solid fa-spinner fa-spin mr-1.5"></i>Starting camera...</span>
+          <div id="cam-scanner-box" class="w-full min-h-[230px] rounded-2xl overflow-hidden bg-slate-900 flex items-center justify-center text-white text-xs">
+            <span><i class="fa-solid fa-spinner fa-spin mr-1.5"></i>${isSi ? 'HD කැමරාව ආරම්භ වෙමින්...' : 'Starting HD camera...'}</span>
           </div>
 
-          <div id="cam-scan-status" class="mt-3 text-center text-xs font-bold text-emerald-700 min-h-[20px]"></div>
+          <!-- Camera Enhancement Toolbar: Flash / Focus / HD Photo -->
+          <div class="mt-2.5 flex items-center gap-2">
+            <button id="cam-torch-btn" type="button" onclick="toggleCamTorch('cam')"
+              class="hidden py-2 px-2.5 rounded-xl bg-slate-800 text-white text-[11px] font-bold flex items-center justify-center gap-1.5 shrink-0 transition">
+              <i class="fa-solid fa-bolt"></i><span>Flash</span>
+            </button>
+            <button type="button" onclick="pulseCamFocus()"
+              class="py-2 px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-[11px] font-bold flex items-center justify-center gap-1.5 shrink-0 transition">
+              <i class="fa-solid fa-crosshairs text-blue-600"></i><span>${isSi ? 'Focus' : 'Refocus'}</span>
+            </button>
+            <label class="flex-1 min-w-0 py-2 px-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition" id="cam-photo-label">
+              <i class="fa-solid fa-camera-retro text-amber-600 shrink-0"></i><span class="truncate">${isSi ? 'HD Photo (බොඳ Barcode)' : 'HD Photo Scan'}</span>
+              <input type="file" accept="image/*" capture="environment" onchange="handleBarcodePhotoScan(event, '${target}')" class="hidden" />
+            </label>
+          </div>
 
-          <div class="mt-3 flex gap-2">
+          <!-- Digital Zoom Slider (shown automatically when camera supports zoom) -->
+          <div id="cam-zoom-wrap" class="hidden mt-2.5 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-2.5 text-[11px]">
+            <i class="fa-solid fa-magnifying-glass-minus text-slate-400"></i>
+            <input id="cam-zoom-range" type="range" min="1" max="4" step="0.1" value="1" oninput="setCamZoom(this.value, 'cam')"
+              class="flex-1 h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer" />
+            <i class="fa-solid fa-magnifying-glass-plus text-blue-600"></i>
+            <span id="cam-zoom-val" class="font-mono font-bold text-slate-700 w-9 text-right">1.0x</span>
+          </div>
+
+          <div id="cam-scan-status" class="mt-2.5 text-center text-xs font-bold text-emerald-700 min-h-[18px]"></div>
+
+          <!-- Manual Barcode Fallback -->
+          <div class="mt-2 flex items-center gap-1.5">
+            <input id="cam-manual-code" type="text" placeholder="${isSi ? 'අපැහැදිලි නම් Barcode අංකය ටයිප් කරන්න...' : 'Or type barcode manually...'}"
+              onkeydown="if(event.key==='Enter'){ event.preventDefault(); submitManualScanCode('${target}'); }"
+              class="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-blue-500 outline-none text-xs font-mono font-bold" />
+            <button type="button" onclick="submitManualScanCode('${target}')" class="px-3.5 py-2 rounded-xl brand-gradient-3d text-white text-xs font-bold shrink-0">
+              ${isSi ? 'එකතු කරන්න' : 'Add'}
+            </button>
+          </div>
+
+          <div class="mt-2.5 flex gap-2">
             <button type="button" onclick="stopCameraScanner(); closeModal();" class="flex-1 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold">
               ${isSi ? 'වසන්න' : 'Done / Close'}
             </button>
@@ -2686,7 +3041,6 @@
         </div>
       `, 'max-w-md');
 
-      // Override closeModal backdrop click cleanup
       const modalRoot = document.getElementById('modal-root');
       const prevOnClick = modalRoot.onclick;
       modalRoot.onclick = (e) => {
@@ -2699,10 +3053,10 @@
 
       setTimeout(() => {
         try {
-          html5QrScanner = new Html5Qrcode('cam-scanner-box');
-          html5QrScanner.start(
-            { facingMode: 'environment' },
-            { fps: 12, qrbox: { width: 250, height: 140 } },
+          html5QrScanner = createScannerInstance('cam-scanner-box');
+          startHDScannerWithFallback(
+            html5QrScanner,
+            getSmartQrConfig(),
             (decodedText) => {
               const now = Date.now();
               if (decodedText === lastScanText && now - lastScanAt < 1400) return;
@@ -2710,11 +3064,11 @@
               lastScanAt = now;
               handleCameraDecoded(decodedText, target);
             },
-            () => {}
+            'cam'
           ).catch((err) => {
             const box = document.getElementById('cam-scanner-box');
             if (box) {
-              box.innerHTML = `<div class="p-6 text-center text-rose-300 text-xs"><i class="fa-solid fa-video-slash text-2xl mb-2 block"></i>Camera access denied or unavailable.<br/><span class="text-[10px] text-slate-400">${escapeHtml(String(err || ''))}</span></div>`;
+              box.innerHTML = `<div class="p-5 text-center text-amber-200 text-xs"><i class="fa-solid fa-video-slash text-2xl mb-2 block"></i>${isSi ? 'Live කැමරාව විවෘත නොවීය. පහත <strong>HD Photo</strong> බොත්තම ඔබා පැහැදිලි photo එකක් ගන්න.' : 'Live camera unavailable. Tap <strong>HD Photo Scan</strong> below to use your phone\'s sharp camera!'}<br/><span class="text-[10px] text-slate-400">${escapeHtml(String(err || ''))}</span></div>`;
             }
           });
         } catch (e) {
@@ -5156,13 +5510,36 @@
                   <i class="fa-solid fa-wand-magic-sparkles"></i>
                 </button>
               </div>
-              <!-- Inline Phone Camera Scanner (keeps form data intact!) -->
-              <div id="prd-cam-wrap" class="hidden mt-2.5 rounded-2xl overflow-hidden border-2 border-blue-200 bg-slate-900 relative">
-                <div id="prd-cam-box" class="w-full min-h-[190px] flex items-center justify-center"></div>
-                <button type="button" onclick="stopCameraScanner()"
-                  class="absolute top-2 right-2 z-10 px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[10px] font-bold shadow">
-                  <i class="fa-solid fa-xmark mr-1"></i>Close Cam
-                </button>
+              <!-- Inline HD Phone Camera Scanner (keeps form data intact!) -->
+              <div id="prd-cam-wrap" class="hidden mt-2.5 rounded-2xl overflow-hidden border-2 border-blue-200 bg-slate-900 p-2 space-y-2">
+                <div class="relative rounded-xl overflow-hidden">
+                  <div id="prd-cam-box" class="w-full min-h-[190px] flex items-center justify-center"></div>
+                  <span id="prd-res-badge" class="absolute top-2 left-2 z-10 px-1.5 py-0.5 rounded bg-black/60 text-white text-[9px] font-bold">HD</span>
+                  <button type="button" onclick="stopCameraScanner()"
+                    class="absolute top-2 right-2 z-10 px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[10px] font-bold shadow">
+                    <i class="fa-solid fa-xmark mr-1"></i>Close
+                  </button>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <button id="prd-torch-btn" type="button" onclick="toggleCamTorch('prd')"
+                    class="hidden px-2.5 py-1.5 rounded-lg bg-slate-800 text-white text-[10px] font-bold shrink-0">
+                    <i class="fa-solid fa-bolt mr-1"></i>Flash
+                  </button>
+                  <button type="button" onclick="pulseCamFocus()"
+                    class="px-2.5 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[10px] font-bold shrink-0">
+                    <i class="fa-solid fa-crosshairs mr-1"></i>Focus
+                  </button>
+                  <label class="flex-1 py-1.5 px-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-900 text-[10px] font-extrabold text-center cursor-pointer">
+                    <i class="fa-solid fa-camera-retro mr-1"></i>${db.settings.lang === 'si' ? 'HD Photo (බොඳ Barcode)' : 'HD Photo Scan'}
+                    <input type="file" accept="image/*" capture="environment" onchange="handleBarcodePhotoScan(event, 'product')" class="hidden" />
+                  </label>
+                </div>
+                <div id="prd-zoom-wrap" class="hidden flex items-center gap-2 px-1 text-[10px] text-white">
+                  <i class="fa-solid fa-magnifying-glass-minus text-slate-300"></i>
+                  <input id="prd-zoom-range" type="range" min="1" max="4" step="0.1" value="1" oninput="setCamZoom(this.value, 'prd')" class="flex-1 h-1.5 bg-slate-600 rounded-lg cursor-pointer" />
+                  <span id="prd-zoom-val" class="font-mono font-bold w-8 text-right">1.0x</span>
+                </div>
+                <div id="prd-cam-status" class="text-center text-[10px] font-bold text-amber-300"></div>
               </div>
             </div>
             <div class="sm:col-span-2">
